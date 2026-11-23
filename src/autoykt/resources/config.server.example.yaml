@@ -13,6 +13,17 @@ platform:
   handshake_timeout: 10
   metadata_wait_seconds: 30
   metadata_retry_seconds: 1
+  traffic:
+    enabled: true
+    max_concurrency: 2
+    requests_per_second: 1
+    burst: 3
+    retry_attempts: 2
+    retry_base_seconds: 1
+    retry_max_seconds: 30
+    jitter_ratio: 0.2
+    rate_limit_cooldown_seconds: 60
+    rate_limit_max_cooldown_seconds: 900
 courseware:
   enabled: true # Discover all visible decks through lesson_info_v2.
   download_images: true # Save original pages; incomplete downloads do not block questions.
@@ -76,3 +87,12 @@ webhook:
     - preparation_progress
     - submission_skipped
     - entry_mode_unavailable
+workbench_notifications:
+  enabled: false # Set your workbench origin and publish credential before enabling.
+  base_url: "" # e.g. https://workbench.example.com
+  endpoint: /api/v2/workbench/notifications/publish
+  token_env: AUTOYKT_WORKBENCH_NOTIFICATION_TOKEN
+  timeout_seconds: 5
+  attempts: 5
+  queue_size: 200
+  retention_seconds: 86400

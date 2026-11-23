@@ -91,6 +91,9 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(config.answering.mode, "notify")
         self.assertFalse(config.answering.providers)
         self.assertTrue(config.platform.auto_login)
+        self.assertTrue(config.platform.traffic.enabled)
+        self.assertEqual(config.platform.traffic.max_concurrency, 2)
+        self.assertEqual(config.platform.traffic.requests_per_second, 1)
 
     def test_cache_scope_manual_precedence_and_content_invalidation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -162,8 +165,14 @@ class CacheTest(unittest.TestCase):
                 old.execute(
                     "INSERT INTO answers VALUES (?,?,?,?,?,?,?,?)",
                     (
-                        domain, "c", "p", question.question_id, question.signature,
-                        '["B"]', "manual", 1,
+                        domain,
+                        "c",
+                        "p",
+                        question.question_id,
+                        question.signature,
+                        '["B"]',
+                        "manual",
+                        1,
                     ),
                 )
             old.close()
@@ -240,6 +249,7 @@ class ProtocolServiceFixture:
         self.change_on_model = False
         self.webhook_failures = self.checkins = 0
         self.persist_submitted = False
+        self.request_headers: list[tuple[str, dict[str, str]]] = []
         self.current: dict = {}
         app = web.Application()
         app.router.add_get("/api/v3/user/basic-info", self.user)
@@ -275,6 +285,18 @@ class ProtocolServiceFixture:
                     "reconnect_seconds": 0.1,
                     "metadata_retry_seconds": 0.03,
                     "metadata_wait_seconds": 1,
+                    "traffic": {
+                        "enabled": True,
+                        "max_concurrency": 2,
+                        "requests_per_second": 1000,
+                        "burst": 20,
+                        "retry_attempts": 0,
+                        "retry_base_seconds": 0.001,
+                        "retry_max_seconds": 0.003,
+                        "jitter_ratio": 0,
+                        "rate_limit_cooldown_seconds": 0.001,
+                        "rate_limit_max_cooldown_seconds": 0.003,
+                    },
                 },
                 "answering": {
                     "mode": "auto",
@@ -313,7 +335,17 @@ class ProtocolServiceFixture:
         await self.client.__aexit__()
         await self.runner.cleanup()
 
+    def record_headers(self, request):
+        """Retain endpoint declarations for adapter-specific assertions."""
+        self.request_headers.append(
+            (
+                request.path,
+                {key.lower(): value for key, value in request.headers.items()},
+            )
+        )
+
     async def user(self, _):
+        self.record_headers(_)
         self.user_reads += 1
         if self.web_profile_unavailable:
             return web.json_response({"code": 900}, status=503)
@@ -332,6 +364,7 @@ class ProtocolServiceFixture:
         return response
 
     async def lessons(self, _):
+        self.record_headers(_)
         if (
             self.require_auth
             and _.headers.get("Cookie") != "sessionid=renewed-cookie"
@@ -357,6 +390,7 @@ class ProtocolServiceFixture:
         )
 
     async def checkin(self, request):
+        self.record_headers(request)
         self.checkins += 1
         payload = await request.json()
         self.assertEqual(payload, {"source": 5, "lessonId": "lesson-1"})
@@ -384,6 +418,7 @@ class ProtocolServiceFixture:
         )
 
     async def fetch(self, request):
+        self.record_headers(request)
         self.fetch_started.set()
         self.fetch_reads += 1
         if self.block_revalidation and self.fetch_reads >= 2:
@@ -407,11 +442,13 @@ class ProtocolServiceFixture:
         )
 
     async def presentation_catalog(self, request):
+        self.record_headers(request)
         self.catalog_reads += 1
         self.assertEqual(request.query["lesson_id"], "lesson-1")
         self.assertEqual(request.headers["Cookie"], self.client.state["cookie"])
         self.assertEqual(
-            request.headers["Referer"], self.origin + "/lesson/fullscreen/v3/lesson-1"
+            request.headers["Referer"],
+            self.origin + "/lesson/fullscreen/v3/lesson-1",
         )
         self.assertNotIn("Authorization", request.headers)
         self.assertNotIn("x-client", request.headers)
@@ -421,6 +458,7 @@ class ProtocolServiceFixture:
         return web.json_response({"data": {"presentationList": self.catalog}})
 
     async def submit(self, request):
+        self.record_headers(request)
         self.posts.append(await request.json())
         if self.reject_submit:
             return web.json_response({"code": 900, "msg": "closed"})
@@ -586,7 +624,9 @@ class ProtocolServiceTest(
 ):
     """Exercise the public Web answer service end to end."""
 
-    async def test_standalone_cli_reads_back_an_answer_without_integrations(self):
+    async def test_standalone_cli_reads_back_an_answer_without_integrations(
+        self,
+    ):
         directory = Path(self.temp.name)
         config = self.config.model_copy(deep=True)
         config.data_dir = str(directory / "standalone")
@@ -1301,9 +1341,7 @@ class ProtocolServiceTest(
     ):
         self.config.courseware.download_images = True
         self.catalog_rejected = True
-        state = LessonState(
-            "lesson-1", "course-1", presentation_id="deck-1"
-        )
+        state = LessonState("lesson-1", "course-1", presentation_id="deck-1")
         self.service.states[state.lesson_id] = state
 
         await self.service.collect_courseware(state, prepare=False)

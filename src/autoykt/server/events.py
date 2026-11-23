@@ -15,6 +15,7 @@ from uuid import uuid4
 import aiohttp
 
 from autoykt.server.config import ServerConfig
+from autoykt.server.notifications import WorkbenchNotificationPublisher
 
 
 logger = logging.getLogger("autoykt.server")
@@ -51,6 +52,11 @@ class EventWriter:
         self.changed = asyncio.Event()
         self.last_delivery: float | None = None
         self.last_error: str | None = None
+        self.workbench = (
+            WorkbenchNotificationPublisher(config)
+            if config.workbench_notifications.enabled
+            else None
+        )
         self.destination = hashlib.sha256(
             (config.webhook.url or "").encode()
         ).hexdigest()
@@ -76,6 +82,8 @@ class EventWriter:
         """Resume unexpired deliveries for the configured destination."""
         if self.db is not None and self.worker is None:
             self.worker = asyncio.create_task(self._deliver())
+        if self.workbench is not None:
+            await self.workbench.start()
 
     async def emit(
         self,
@@ -127,6 +135,12 @@ class EventWriter:
         if self.db is not None and (not selected or kind in selected):
             self._enqueue(event, line)
             self.changed.set()
+        if self.workbench is not None:
+            try:
+                self.workbench.enqueue(event)
+            except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+                self.workbench.last_error = "notification_enqueue_failed"
+                logger.warning("workbench notification enqueue failed")
         return event
 
     def _enqueue(self, event, line):
@@ -274,13 +288,16 @@ class EventWriter:
                 "destination=? AND expires>?",
                 (self.destination, time.time()),
             ).fetchone()[0]
-        return {
+        status = {
             "configured": bool(self.config.webhook.url),
             "pending": count,
             "worker_alive": self.worker is not None and not self.worker.done(),
             "last_delivery": self.last_delivery,
             "last_error": self.last_error,
         }
+        if self.workbench is not None:
+            status["workbench"] = self.workbench.status()
+        return status
 
     async def flush(self, timeout: float = 5):
         """Wait for current unexpired deliveries to leave the outbox."""
@@ -290,6 +307,8 @@ class EventWriter:
                 await asyncio.sleep(0.02)
 
         await asyncio.wait_for(wait(), timeout)
+        if self.workbench is not None:
+            await self.workbench.flush(timeout)
 
     async def wait_delivered(self, event_id: str, timeout: float):
         """Require a 2xx receipt, including one from another sender process."""
@@ -304,8 +323,21 @@ class EventWriter:
 
         await asyncio.wait_for(wait(), timeout)
 
+    async def wait_workbench_delivered(self, event_id: str, timeout: float):
+        """Wait for the optional workbench destination."""
+        if self.workbench is None:
+            raise ValueError("workbench notification delivery is disabled")
+        await self.workbench.wait_delivered(event_id, timeout)
+
     async def close(self):
         """Drain briefly and retain remaining deliveries for the next start."""
+        if self.workbench is not None:
+            try:
+                await self.workbench.flush()
+            except asyncio.TimeoutError:
+                pass
+            await self.workbench.close()
+            self.workbench = None
         if self.worker:
             try:
                 await self.flush()

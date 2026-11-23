@@ -13,6 +13,36 @@ import yaml
 from autoykt.core.config import ConfigModel, ModelProviderConfig
 
 
+class TrafficConfig(ConfigModel):
+    """Bound outbound Rain Classroom traffic and transient-error retries."""
+
+    enabled: bool = True
+    max_concurrency: int = Field(default=2, ge=1, le=16)
+    requests_per_second: float = Field(default=1.0, gt=0)
+    burst: int = Field(default=3, ge=1, le=20)
+    retry_attempts: int = Field(default=2, ge=0, le=5)
+    retry_base_seconds: float = Field(default=1.0, gt=0, le=60)
+    retry_max_seconds: float = Field(default=30.0, gt=0, le=3600)
+    jitter_ratio: float = Field(default=0.2, ge=0, le=1)
+    rate_limit_cooldown_seconds: float = Field(default=60.0, ge=0, le=3600)
+    rate_limit_max_cooldown_seconds: float = Field(
+        default=900.0, ge=0, le=86400
+    )
+
+    @model_validator(mode="after")
+    def ordered_cooldowns(self):
+        """Keep the first cooldown inside the configured maximum."""
+        if (
+            self.rate_limit_max_cooldown_seconds
+            < self.rate_limit_cooldown_seconds
+        ):
+            raise ValueError(
+                "rate_limit_max_cooldown_seconds must be at least "
+                "rate_limit_cooldown_seconds"
+            )
+        return self
+
+
 class PlatformConfig(ConfigModel):
     """One account and one Rain Classroom environment."""
 
@@ -28,6 +58,7 @@ class PlatformConfig(ConfigModel):
     handshake_timeout: float = Field(default=10, gt=0)
     metadata_wait_seconds: float = Field(default=30, gt=0)
     metadata_retry_seconds: float = Field(default=1, gt=0)
+    traffic: TrafficConfig = Field(default_factory=TrafficConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -36,7 +67,9 @@ class PlatformConfig(ConfigModel):
         if cls is PlatformConfig and isinstance(data, dict):
             data = dict(data)
             if data.pop("entry_mode", "web") != "web":
-                raise ValueError("当前配置需要独立入口扩展。答题服务使用 Web 配置。")
+                raise ValueError(
+                    "当前配置需要独立入口扩展。答题服务使用 Web 配置。"
+                )
             data.pop("app_session_file", None)
         return data
 
@@ -136,6 +169,104 @@ class WebhookConfig(ConfigModel):
         return value
 
 
+class WorkbenchNotificationConfig(ConfigModel):
+    """Publish selected major events to the workbench notification service."""
+
+    enabled: bool = False
+    base_url: str = ""
+    endpoint: str = "/api/v2/workbench/notifications/publish"
+    token_env: str = "AUTOYKT_WORKBENCH_NOTIFICATION_TOKEN"
+    ca_file: str | None = None
+    timeout_seconds: float = Field(default=5, gt=0, le=30)
+    attempts: int = Field(default=5, ge=1, le=10)
+    retry_base_seconds: float = Field(default=1, gt=0, le=60)
+    retry_max_seconds: float = Field(default=30, gt=0, le=3600)
+    jitter_ratio: float = Field(default=0.2, ge=0, le=1)
+    queue_size: int = Field(default=200, ge=1)
+    retention_seconds: float = Field(default=86400, gt=0)
+    events: list[str] = Field(
+        default_factory=lambda: [
+            "notification_test",
+            "login_required",
+            "entry_mode_unavailable",
+            "classroom_entry_result",
+            "lesson_connected",
+            "lesson_finished",
+            "question_detected",
+            "answer_ready",
+            "submission_result",
+            "submission_unresolved",
+            "traffic_cooldown_opened",
+            "traffic_cooldown_recovered",
+        ]
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_origin(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "workbench notification base_url must be an HTTP(S) origin"
+            )
+        return value.rstrip("/")
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (
+            not value.startswith("/")
+            or value.startswith("//")
+            or parsed.scheme
+            or parsed.netloc
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "workbench notification endpoint must be an absolute path"
+            )
+        return value
+
+    @field_validator("token_env")
+    @classmethod
+    def validate_token_env(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized.isidentifier():
+            raise ValueError(
+                "workbench notification token_env must be an environment name"
+            )
+        return normalized
+
+    @field_validator("events")
+    @classmethod
+    def unique_events(cls, value: list[str]) -> list[str]:
+        events = list(dict.fromkeys(event.strip() for event in value))
+        if any(not event for event in events):
+            raise ValueError("workbench notification events cannot be empty")
+        return events
+
+    @model_validator(mode="after")
+    def require_enabled_origin(self):
+        """Require an explicit destination before sending notifications."""
+        if self.enabled and not self.base_url:
+            raise ValueError(
+                "workbench_notifications.base_url is required when enabled"
+            )
+        return self
+
+
 class DiagnosticsConfig(ConfigModel):
     """Temporarily retain message shapes for an unattended live test."""
 
@@ -162,6 +293,9 @@ class ServerConfig(ConfigModel):
     courseware: CoursewareConfig = Field(default_factory=CoursewareConfig)
     control: ControlConfig = Field(default_factory=ControlConfig)
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
+    workbench_notifications: WorkbenchNotificationConfig = Field(
+        default_factory=WorkbenchNotificationConfig
+    )
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     _directory: Path = PrivateAttr(default_factory=Path.cwd)
 
@@ -179,7 +313,7 @@ class ServerConfig(ConfigModel):
 def load_server_config(
     path: str | Path, *, schema: type[ServerConfig] = ServerConfig
 ) -> ServerConfig:
-    """Load a private YAML configuration with paths relative to its directory."""
+    """Load private YAML paths relative to the configuration directory."""
     source = Path(path).expanduser().resolve()
     config = schema.model_validate(
         yaml.safe_load(source.read_text(encoding="utf-8"))

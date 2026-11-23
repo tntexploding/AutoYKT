@@ -53,6 +53,9 @@ Get-Content "$env:LOCALAPPDATA\AutoYKT\server\data\events.jsonl" -Encoding utf8 
 
 [部署与配置](docs/server.md)包含 Docker Compose、命令行运行、模型密钥、Webhook 和课件导出的说明。
 
+运行事件可写入现有 Webhook。可选的 `workbench_notifications` 通道会把新题、最终
+进班结果、作答和处理异常等重大事件同时发布到工作台通知中心及已启用的 Web Push。
+
 ## 许可证
 
 [MIT](LICENSE)

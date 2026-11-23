@@ -8,6 +8,7 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       AUTOYKT_WEBHOOK_TOKEN: ${AUTOYKT_WEBHOOK_TOKEN:-}
+      AUTOYKT_WORKBENCH_NOTIFICATION_TOKEN: ${AUTOYKT_WORKBENCH_NOTIFICATION_TOKEN:-}
     volumes:
       - ./config.server.yaml:/config/server.yaml:ro
       - autoykt_data:/data

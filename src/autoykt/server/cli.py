@@ -81,30 +81,59 @@ async def execute(
     await events.start()
     try:
         if args.command == "notify-test":
-            if not config.webhook.url:
+            webhook_selected = bool(config.webhook.url) and (
+                not config.webhook.events
+                or "notification_test" in config.webhook.events
+            )
+            workbench_selected = (
+                config.workbench_notifications.enabled
+                and "notification_test" in config.workbench_notifications.events
+            )
+            if (
+                workbench_selected
+                and events.workbench is not None
+                and not events.workbench.status()["configured"]
+            ):
                 raise ValueError(
-                    "configure webhook.url before testing phone delivery"
+                    "workbench notification token is missing from "
+                    f"{config.workbench_notifications.token_env}"
                 )
             if (
-                config.webhook.events
-                and "notification_test" not in config.webhook.events
+                config.webhook.url
+                and not webhook_selected
+                and not (workbench_selected)
             ):
                 raise ValueError("webhook.events excludes notification_test")
+            if not webhook_selected and not workbench_selected:
+                raise ValueError(
+                    "configure webhook.url or workbench_notifications "
+                    "before testing phone delivery"
+                )
             event = await events.emit(
                 "notification_test",
                 payload={
                     "message": "AutoYKT 通知链路测试，请在手机上确认收到。"
                 },
             )
-            await events.wait_delivered(
-                event["event_id"],
-                timeout=max(10, config.webhook.timeout_seconds * 2 + 2),
-            )
+            if webhook_selected:
+                await events.wait_delivered(
+                    event["event_id"],
+                    timeout=max(10, config.webhook.timeout_seconds * 2 + 2),
+                )
+            if workbench_selected:
+                await events.wait_workbench_delivered(
+                    event["event_id"],
+                    timeout=max(
+                        10,
+                        config.workbench_notifications.timeout_seconds * 2 + 2,
+                    ),
+                )
             print(
                 json.dumps(
                     {
                         "event_id": event["event_id"],
-                        "webhook_accepted": True,
+                        "webhook_accepted": webhook_selected,
+                        "workbench_published": workbench_selected,
                         "phone_receipt": "confirm_on_phone",
                     }
                 )
@@ -155,6 +184,7 @@ async def execute(
 
 
 def check_health(config) -> int:
+    """Return success only when the local service heartbeat is fresh."""
     path = config.storage / "status.json"
     status = json.loads(path.read_text(encoding="utf-8"))
     age = (

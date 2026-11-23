@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from openai import AsyncOpenAI
 
+from autoykt.server.client import ProtocolError
 from autoykt.server.config import AnswerPolicy
 from autoykt.server.models import (
     Question,
@@ -52,15 +53,17 @@ class AssetStore:
             else {}
         )
         try:
-            async with self.client.http.get(url, headers=headers) as response:
-                response.raise_for_status()
-                chunks = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    chunks.extend(chunk)
-                    if len(chunks) > 20 * 1024 * 1024:
-                        return None
-                data = bytes(chunks)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+            data = await self.client.fetch_bytes(
+                url,
+                headers=headers,
+                maximum=20 * 1024 * 1024,
+            )
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            ProtocolError,
+            ValueError,
+        ):
             return None
         mime = _image_mime(data)
         if not mime:

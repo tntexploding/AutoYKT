@@ -20,6 +20,7 @@ from autoykt.server.client import (
     RECOVERY_ERRORS,
     ClassroomEntryRejected,
     LoginRequired,
+    PlatformRateLimited,
     ProtocolError,
     RejectedSubmission,
     YuketangClient,
@@ -262,7 +263,9 @@ class ClassroomService:
         try:
             await asyncio.wait(
                 waiting,
-                timeout=self.config.platform.poll_seconds,
+                timeout=self.client.traffic.jitter(
+                    self.config.platform.poll_seconds
+                ),
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
@@ -427,11 +430,12 @@ class ClassroomService:
                         )
                 self._write_status("running")
             if not state.ended:
-                await asyncio.sleep(
+                retry_delay = (
                     self.config.platform.poll_seconds
                     if state.connection == "entry_refused"
                     else self.config.platform.reconnect_seconds
                 )
+                await asyncio.sleep(self.client.traffic.jitter(retry_delay))
 
     async def restore_entry(self, mode="web"):
         previous = self.client.entry_mode
@@ -725,14 +729,12 @@ class ClassroomService:
             "slide",
         }:
             target = presentation or state.presentation_id
-            if (
-                operation not in {"presentationupdated", "presentationcreated"}
-                and not self._courseware_needed(state, target)
-            ):
+            if operation not in {
+                "presentationupdated",
+                "presentationcreated",
+            } and not self._courseware_needed(state, target):
                 return
-            task = asyncio.create_task(
-                self._background_fetch(state, target)
-            )
+            task = asyncio.create_task(self._background_fetch(state, target))
             self.background.add(task)
             task.add_done_callback(self.background.discard)
 
@@ -773,7 +775,9 @@ class ClassroomService:
         """Follow the official catalog, retaining live capture on failure."""
         if force or time.monotonic() >= state.catalog_retry_after:
             try:
-                catalog = await self.client.presentation_catalog(state.lesson_id)
+                catalog = await self.client.presentation_catalog(
+                    state.lesson_id
+                )
                 state.catalog_ok = True
                 state.catalog_retry_after = 0
                 state.catalog_error = None
@@ -809,7 +813,9 @@ class ClassroomService:
             if self.stop.is_set() or state.ended:
                 break
             if force or self._courseware_needed(state, presentation):
-                await self._background_fetch(state, presentation, prepare=prepare)
+                await self._background_fetch(
+                    state, presentation, prepare=prepare
+                )
         if not state.ended and not self.stop.is_set():
             await self.report_extraction(state)
             if (
@@ -900,7 +906,8 @@ class ClassroomService:
         state.presentations.add(presentation)
         if (
             data.get("datacompleted") is False
-            or len(data.get("slides") or []) < state.expected_pages.get(presentation, 0)
+            or len(data.get("slides") or [])
+            < state.expected_pages.get(presentation, 0)
         ) and presentation in state.courseware:
             state.courseware[presentation]["complete"] = False
         return data
@@ -920,9 +927,9 @@ class ClassroomService:
         try:
             data = await self.fetch(state, presentation)
             questions = self.cache.questions(state.course_id, presentation)
-            slides = self.cache.presentation(
-                state.course_id, presentation
-            ).get("slides", [])
+            slides = self.cache.presentation(state.course_id, presentation).get(
+                "slides", []
+            )
             status = {
                 "ok": True,
                 "complete": data.get("datacompleted") is not False,
@@ -1005,7 +1012,9 @@ class ClassroomService:
             progress["slides"] > 0
             and not failed
             and not incomplete
-            and (not self.config.courseware.download_images or saved == expected)
+            and (
+                not self.config.courseware.download_images or saved == expected
+            )
         )
         state.extraction = (
             "all_visible"
@@ -1553,7 +1562,7 @@ class ClassroomService:
             await self.client.submit(
                 state.lesson_id, question.question_id, question.kind, answer
             )
-        except RejectedSubmission:
+        except (RejectedSubmission, PlatformRateLimited):
             self.cache.mark_submission(
                 state.lesson_id, question, answer, "rejected"
             )

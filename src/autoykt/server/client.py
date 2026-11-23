@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from autoykt.server.config import ServerConfig
+from autoykt.server.traffic import RequestGovernor
 
 
 class ProtocolError(RuntimeError):
@@ -52,6 +53,31 @@ class ClassroomEntryRejected(ProtocolError):
         super().__init__(f"classroom entry rejected: code={code}")
 
 
+class PlatformRateLimited(ProtocolError):
+    """The platform rejected a request because of rate limiting."""
+
+    def __init__(self, retry_after: float = 0):
+        self.code = 429
+        self.retry_after = retry_after
+        super().__init__("platform rate limited", http_status=429)
+
+
+class PlatformTransientError(ProtocolError):
+    """The platform remained unavailable after safe request retries."""
+
+    def __init__(self, status, retry_after: float = 0):
+        self.code = status
+        self.retry_after = retry_after
+        super().__init__(f"platform HTTP {status}", http_status=status)
+
+
+class RequestDeadlineExpired(ProtocolError):
+    """A paced request could not start before its hard deadline."""
+
+    def __init__(self):
+        super().__init__("request deadline elapsed")
+
+
 PLATFORM_ERRORS = (
     ProtocolError,
     aiohttp.ClientError,
@@ -59,6 +85,7 @@ PLATFORM_ERRORS = (
     ValueError,
 )
 RECOVERY_ERRORS = PLATFORM_ERRORS + (KeyError, TypeError)
+
 
 class YuketangClient:
     """Use a private cookie and per-lesson rotated Bearer tokens."""
@@ -90,6 +117,7 @@ class YuketangClient:
         if self.session_path.exists():
             self.reload_session()
         self.http: aiohttp.ClientSession | None = None
+        self.traffic = RequestGovernor(config.platform.traffic)
 
     @property
     def session_path(self):
@@ -159,6 +187,65 @@ class YuketangClient:
             headers["Authorization"] = "Bearer " + token.removeprefix("Bearer ")
         return headers
 
+    async def _governed_http(
+        self,
+        method: str,
+        url: str,
+        *,
+        path_label: str,
+        headers,
+        consume,
+        deadline_timestamp: float | None = None,
+        **kwargs,
+    ) -> Any:
+        """Apply global pacing and safe retries around one HTTP operation."""
+        assert self.http is not None
+        retries = (
+            self.traffic.retry_attempts
+            if method.upper() in {"GET", "HEAD", "OPTIONS"}
+            else 0
+        )
+        for attempt in range(retries + 1):
+            retry = False
+            async with self.traffic.slot():
+                if (
+                    deadline_timestamp is not None
+                    and time.time() >= deadline_timestamp
+                ):
+                    raise RequestDeadlineExpired()
+                async with self.http.request(
+                    method, url, headers=headers, **kwargs
+                ) as response:
+                    retry_after = self.traffic.observe(
+                        response.status, response.headers
+                    )
+                    if attempt < retries and self.traffic.retryable_response(
+                        method, response.status
+                    ):
+                        retry = True
+                    else:
+                        if response.status in {401, 403}:
+                            raise LoginRequired(
+                                "platform session expired or access denied",
+                                response.status,
+                                http_status=response.status,
+                            )
+                        if response.status == 429:
+                            raise PlatformRateLimited(retry_after)
+                        if 500 <= response.status < 600:
+                            raise PlatformTransientError(
+                                response.status, retry_after
+                            )
+                        if response.status >= 400:
+                            raise ProtocolError(
+                                f"platform HTTP {response.status} at "
+                                f"{path_label.split('?')[0]}",
+                                http_status=response.status,
+                            )
+                        return await consume(response)
+            if not retry:
+                break
+
     async def request(
         self,
         method: str,
@@ -167,28 +254,14 @@ class YuketangClient:
         lesson: str = "",
         headers: dict | None = None,
         allow_missing_code: bool = False,
+        deadline_timestamp: float | None = None,
         **kwargs,
     ):
         """Check HTTP and business status, and capture Set-Auth rotation."""
         assert self.http is not None
         request_cookie = self.state.get("cookie", "")
-        async with self.http.request(
-            method,
-            self.origin + path,
-            headers=self.headers(lesson) if headers is None else headers,
-            **kwargs,
-        ) as response:
-            if response.status in {401, 403}:
-                raise LoginRequired(
-                    "platform session expired or access denied",
-                    response.status,
-                    http_status=response.status,
-                )
-            if response.status >= 400:
-                raise ProtocolError(
-                    f"platform HTTP {response.status} at {path.split('?')[0]}",
-                    http_status=response.status,
-                )
+
+        async def consume(response):
             token = response.headers.get("Set-Auth")
             if (token and lesson) or response.cookies:
                 self.reload_session()
@@ -223,7 +296,9 @@ class YuketangClient:
                     )
                 ):
                     raise LoginRequired(
-                        "platform login expired", code, http_status=response.status
+                        "platform login expired",
+                        code,
+                        http_status=response.status,
                     )
                 if path == "/api/v3/lesson/checkin" and code is not None:
                     raise ClassroomEntryRejected(code)
@@ -239,6 +314,47 @@ class YuketangClient:
                 )
             return data
 
+        return await self._governed_http(
+            method,
+            self.origin + path,
+            path_label=path,
+            headers=self.headers(lesson) if headers is None else headers,
+            consume=consume,
+            deadline_timestamp=deadline_timestamp,
+            **kwargs,
+        )
+
+    async def fetch_bytes(
+        self,
+        url: str,
+        *,
+        headers=None,
+        maximum: int = 20 * 1024 * 1024,
+    ) -> bytes:
+        """Fetch one bounded image through the same global traffic policy."""
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("asset URL must be HTTP(S)")
+
+        async def consume(response):
+            chunks = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                chunks.extend(chunk)
+                if len(chunks) > maximum:
+                    raise ProtocolError("asset exceeds configured size limit")
+            return bytes(chunks)
+
+        data = await self._governed_http(
+            "GET",
+            url,
+            path_label=parsed.path or "/",
+            headers=headers,
+            consume=consume,
+        )
+        if not isinstance(data, bytes):
+            raise ProtocolError("asset response body is invalid")
+        return data
+
     async def probe(self) -> dict:
         """Read the session and classroom list without entering a class."""
         started = time.monotonic()
@@ -249,13 +365,21 @@ class YuketangClient:
         ):
             try:
                 data = await self.request("GET", path)
-                item = {"endpoint": name, "ok": True, "code": data.get("code", 0)}
+                item = {
+                    "endpoint": name,
+                    "ok": True,
+                    "code": data.get("code", 0),
+                }
                 if name == "lessons":
                     item["active_lessons"] = self._lessons(data)
                 results.append(item)
             except PLATFORM_ERRORS as error:
                 results.append(
-                    {"endpoint": name, "ok": False, "error": type(error).__name__}
+                    {
+                        "endpoint": name,
+                        "ok": False,
+                        "error": type(error).__name__,
+                    }
                 )
         return {
             "ok": all(item["ok"] for item in results),
@@ -303,6 +427,8 @@ class YuketangClient:
             if self.state.get("user_id"):
                 return str(self.state["user_id"])
             response = await self.request("GET", "/api/v3/user/basic-info")
+        if response is None:
+            raise ProtocolError("account user profile is unavailable")
         profile = response.get("data") or {}
         if not isinstance(profile, dict):
             raise ProtocolError("account user profile was not an object")
@@ -353,7 +479,9 @@ class YuketangClient:
                 raise ProtocolError("lesson catalog contains an invalid deck")
             key = str(item.get("id") or item.get("presentationID") or "")
             if not key:
-                raise ProtocolError("lesson catalog contains a deck without an ID")
+                raise ProtocolError(
+                    "lesson catalog contains a deck without an ID"
+                )
             slides = item.get("slides")
             result[key] = {
                 "id": key,
@@ -438,23 +566,25 @@ class YuketangClient:
             if data.get("ticket"):
                 await on_ticket(str(data["ticket"]))
             if data.get("UserID") and data.get("Auth"):
-                async with self.http.post(
-                    self.origin + "/pc/web_login",
-                    headers=self.headers(),
-                    json={"UserID": data["UserID"], "Auth": data["Auth"]},
-                ) as response:
-                    response.raise_for_status()
-                    body = await response.json(content_type=None)
-                    if body.get("code", 0) != 0 or not response.cookies:
-                        raise LoginRequired(
-                            "QR exchange returned no session cookie"
+                async with self.traffic.slot():
+                    async with self.http.post(
+                        self.origin + "/pc/web_login",
+                        headers=self.headers(),
+                        json={"UserID": data["UserID"], "Auth": data["Auth"]},
+                    ) as response:
+                        self.traffic.observe(response.status, response.headers)
+                        response.raise_for_status()
+                        body = await response.json(content_type=None)
+                        if body.get("code", 0) != 0 or not response.cookies:
+                            raise LoginRequired(
+                                "QR exchange returned no session cookie"
+                            )
+                        self.state["cookie"] = "; ".join(
+                            f"{key}={value.value}"
+                            for key, value in response.cookies.items()
                         )
-                    self.state["cookie"] = "; ".join(
-                        f"{key}={value.value}"
-                        for key, value in response.cookies.items()
-                    )
-                    self.state["tokens"] = {}
-                    self.state.pop("user_id", None)
-                    self.save_session()
-                    return
+                        self.state["tokens"] = {}
+                        self.state.pop("user_id", None)
+                        self.save_session()
+                        return
         raise LoginRequired("QR login ended before completion")

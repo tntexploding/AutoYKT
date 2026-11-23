@@ -99,7 +99,11 @@ class LoginRecovery:
                         "attempt_id": attempt,
                     },
                 )
-                await asyncio.sleep(self.config.platform.login_retry_seconds)
+                await asyncio.sleep(
+                    self.client.traffic.jitter(
+                        self.config.platform.login_retry_seconds
+                    )
+                )
 
     async def close(self):
         """Cancel an outstanding scan when shutting down."""
