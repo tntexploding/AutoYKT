@@ -58,4 +58,5 @@ Get-Content "$env:LOCALAPPDATA\AutoYKT\server\data\events.jsonl" -Encoding utf8 
 
 ## 许可证
 
-[MIT](LICENSE)
+本项目原创部分采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。
+改编自 thuhollow2/yuketang 的代码保留[原 MIT 许可](third_party/thuhollow2-LICENSE.txt)。
